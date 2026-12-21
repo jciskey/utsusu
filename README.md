@@ -18,6 +18,7 @@ Specific use-cases:
   - Examples:
     - A Nomad jobspec for your specific cluster setup
     - A standalone single-file script with standard headers and dependencies (see `examples/rust-script` for an example of this)
+    - SQLite table creation + CRUD functions
 - Single CLI command to stamp out a full directory from a template.
   - Examples:
     - A new project template with a README, license file, dependencies, and baseline code tree
@@ -45,4 +46,4 @@ Example usage:
 utsusu --templates-dir examples utsusu-template
 ```
 
-Sample configurations can be found in the examples directory. The `utsusu-template` example will produce a simple single-file template that you can work off of to get started.
+Sample configurations can be found in the examples directory. The `utsusu-template` example will produce a simple single-file template that you can work off of to get started building your own templates.
