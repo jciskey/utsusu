@@ -1,26 +1,32 @@
 //! This module provides configuration specification and parsing for templates.
 
 use std::fmt;
+use std::str::FromStr;
 use std::fs::read_to_string;
 use std::path::Path;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use saphyr::{LoadableYamlNode, YamlOwned, ScalarOwned};
 use globset::{Glob, GlobSet};
+use itertools;
+use itertools::Itertools;
 
 // TODO:
 // - config string parsing fn
 // - config file parsing fn
 
-const CONFIG_KEY_OUTPUT_TYPE: &str = "type";
-const CONFIG_KEY_OUTPUT_TOP_LEVEL: &str = "output";
-const CONFIG_KEY_OUTPUT_FILENAME: &str = "filename";
-const CONFIG_KEY_OUTPUT_DIRECTORY: &str = "directory";
-const CONFIG_KEY_INCLUDED_FILES: &str = "include";
-const CONFIG_KEY_VARIABLES: &str = "variables";
+pub const CONFIG_KEY_OUTPUT_TYPE: &str = "type";
+pub const CONFIG_KEY_OUTPUT_TOP_LEVEL: &str = "output";
+pub const CONFIG_KEY_OUTPUT_FILENAME: &str = "filename";
+pub const CONFIG_KEY_OUTPUT_DIRECTORY: &str = "directory";
+pub const CONFIG_KEY_INCLUDED_FILES: &str = "include";
+pub const CONFIG_KEY_VARIABLES: &str = "variables";
+
+pub const CONFIG_VALUE_OUTPUT_TYPE_FILE: &str = "file";
+pub const CONFIG_VALUE_OUTPUT_TYPE_DIRECTORY: &str = "directory";
 
 
 /// Represents the different output types of a particular template
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateOutputType {
     /// The template renders a single file
     File,
@@ -29,12 +35,45 @@ pub enum TemplateOutputType {
     Directory,
 }
 
+impl fmt::Display for TemplateOutputType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        let strval = match self {
+            TemplateOutputType::File => CONFIG_VALUE_OUTPUT_TYPE_FILE,
+            TemplateOutputType::Directory => CONFIG_VALUE_OUTPUT_TYPE_DIRECTORY,
+        };
+
+        write!(f, "{}", strval)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TemplateOutputTypeParseError;
+
+impl FromStr for TemplateOutputType {
+    type Err = TemplateOutputTypeParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            CONFIG_VALUE_OUTPUT_TYPE_FILE => Ok(TemplateOutputType::File),
+            CONFIG_VALUE_OUTPUT_TYPE_DIRECTORY => Ok(TemplateOutputType::Directory),
+            _ => Err(TemplateOutputTypeParseError),
+        }
+    }
+}
+
 /// Contains the configuration for a particular template.
 #[derive(Clone)]
 pub struct TemplateConfig {
 
     /// The glob matching patterns for files that should be included in the rendered output
     included_file_patterns: GlobSet,
+
+    /// The raw strings used to build the `included_file_patterns` GlobSet.
+    ///
+    /// Since GlobSet doesn't implement PartialEq and can't be converted back into a list of
+    /// strings, we need to keep this around to allow for comparing configs and producing an output
+    /// config string.
+    _internal_included_file_patterns: HashSet<Glob>,
 
     /// This maps variable names to default values.
     variables: HashMap<String, String>,
@@ -58,6 +97,7 @@ impl TemplateConfig {
     pub fn new() -> Self {
         Self {
             included_file_patterns: GlobSet::empty(),
+            _internal_included_file_patterns: HashSet::new(),
             variables: HashMap::new(),
             output_type: TemplateOutputType::File,
             output_filename: None,
@@ -65,14 +105,86 @@ impl TemplateConfig {
         }
     }
 
-    /// Adds a pattern to the list of matching patterns for files that this template will render.
-    pub fn update_included_file_patterns(&mut self, globset: GlobSet) {
-        self.included_file_patterns = globset;
+    pub fn render_config_file(&self) -> String {
+        // We're guaranteed to need at least 5 lines for a non-trivial config
+        let mut lines = Vec::with_capacity(5);
+
+        // Render the output type
+        lines.push(format!("{}: {}", CONFIG_KEY_OUTPUT_TYPE, self.output_type));
+
+        // Render the output filename/directory
+        lines.push(format!("{}:", CONFIG_KEY_OUTPUT_TOP_LEVEL));
+        let empty_str = String::new();
+        let (key, value) = match self.output_type {
+            TemplateOutputType::File => (CONFIG_KEY_OUTPUT_FILENAME, self.output_filename.as_ref().unwrap_or_else(|| &empty_str)),
+            TemplateOutputType::Directory => (CONFIG_KEY_OUTPUT_DIRECTORY, self.output_directory.as_ref().unwrap_or_else(|| &empty_str)),
+        };
+        lines.push(format!("  {}: {}", key, value));
+
+        // Render the included file patterns
+        match self._internal_included_file_patterns.len() {
+            0 => {},
+            1 => {
+                let pattern = self._internal_included_file_patterns
+                    .iter()
+                    .next()
+                    .map_or_default(|glob| {
+                        glob.glob()
+                    });
+                lines.push(format!("{}: \"{}\"", CONFIG_KEY_INCLUDED_FILES, pattern));
+            },
+            _ => {
+                lines.push(format!("{}:", CONFIG_KEY_INCLUDED_FILES));
+                for pattern in itertools::sorted(self._internal_included_file_patterns.iter().map(|g| g.glob())) {
+                    lines.push(format!("  - \"{}\"", pattern));
+                }
+            },
+        };
+
+        // Render the variables
+        match self.variables.len() {
+            0 => {},
+            _ => {
+                lines.push(format!("{}:", CONFIG_KEY_VARIABLES));
+                self.variables.iter()
+                    .sorted_by(|a, b| Ord::cmp(&a.0, &b.0))
+                    .for_each(|(key, default)| {
+                        lines.push(format!("  {}: {}", key, default));
+                    });
+            },
+        };
+
+        // Construct the final config file string
+        lines.join("\n")
+    }
+
+    /// Sets the matching patterns for files that this template will render.
+    pub fn set_included_file_patterns(&mut self, patterns: HashSet<Glob>) -> Result<&mut TemplateConfig, ConfigParseError>{
+        let mut builder = GlobSet::builder();
+        for glob in patterns.iter() {
+            builder.add(glob.clone());
+        }
+        match builder.build() {
+            Ok(globset) => {
+                self._internal_included_file_patterns = patterns;
+                self.included_file_patterns = globset;
+                Ok(self)
+            },
+            Err(glob_err) => {
+                let originating_glob = glob_err.glob().and_then(|s| Some(s.to_string()));
+                Err(ConfigParseError::IncludedFileGlobParseError(originating_glob, glob_err.kind().clone()))
+            },
+        }
     }
 
     /// Returns whether the given file should be rendered by this template.
     pub fn should_include_file<P: AsRef<Path>>(&self, path: &P) -> bool {
         self.included_file_patterns.is_match(path)
+    }
+
+    /// Returns all of the filename patterns to be included.
+    pub fn get_included_file_globs(&self) -> HashSet<Glob> {
+        self._internal_included_file_patterns.clone()
     }
 
     /// Returns clones of all the (key, default) variable pairs.
@@ -90,7 +202,7 @@ impl TemplateConfig {
 
     /// Updates the output type of the template. If the type is actually changed, this will also
     /// wipe the associated output name (filename or directory).
-    pub fn set_output_type(&mut self, output_type: TemplateOutputType) {
+    pub fn set_output_type(&mut self, output_type: TemplateOutputType) -> &mut Self {
         match (self.output_type, output_type) {
             (TemplateOutputType::File, TemplateOutputType::File) |
             (TemplateOutputType::Directory, TemplateOutputType::Directory) => {},
@@ -102,7 +214,9 @@ impl TemplateConfig {
                 self.output_type = output_type;
                 self.output_directory = None;
             }
-        }
+        };
+
+        self
     }
 
     pub fn get_output_type(&self) -> TemplateOutputType {
@@ -111,10 +225,12 @@ impl TemplateConfig {
 
     /// Sets the default output name for a File output template. Does nothing if the output type is
     /// not [TemplateOutputType::File].
-    pub fn set_output_filename(&mut self, filename: String) {
+    pub fn set_output_filename(&mut self, filename: String) -> &mut Self {
         if self.output_type == TemplateOutputType::File {
             self.output_filename = Some(filename);
         }
+
+        self
     }
 
     pub fn get_output_filename(&self) -> Option<&str> {
@@ -123,10 +239,12 @@ impl TemplateConfig {
 
     /// Sets the default output directory name for a Directory output template. Does nothing if the
     /// output type is not [TemplateOutputType::Directory].
-    pub fn set_output_directory(&mut self, directory: String) {
+    pub fn set_output_directory(&mut self, directory: String) -> &mut Self {
         if self.output_type == TemplateOutputType::Directory {
             self.output_directory = Some(directory);
         }
+
+        self
     }
 
     pub fn get_output_directory(&self) -> Option<&str> {
@@ -155,7 +273,19 @@ impl fmt::Debug for TemplateConfig {
 	}
 }
 
-#[derive(Debug, Clone)]
+impl PartialEq for TemplateConfig {
+    fn eq(&self, other: &Self) -> bool {
+        (self._internal_included_file_patterns == other._internal_included_file_patterns) &
+        (self.variables == other.variables) &
+        (self.output_type == other.output_type) &
+        (self.output_filename == other.output_filename) &
+        (self.output_directory == other.output_directory)
+    }
+}
+
+impl Eq for TemplateConfig {}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConfigParseError {
     YamlParseError(saphyr::ScanError),
     ConfigMustBeAMapping,
@@ -196,8 +326,8 @@ pub fn parse_config_from_yaml_string(yaml: &str) -> Result<TemplateConfig, Confi
                             match owned_val {
                                 YamlOwned::Value(ScalarOwned::String(val)) => {
                                     match val.as_str() {
-                                        "file" => TemplateOutputType::File,
-                                        "directory" => TemplateOutputType::Directory,
+                                        CONFIG_VALUE_OUTPUT_TYPE_FILE => TemplateOutputType::File,
+                                        CONFIG_VALUE_OUTPUT_TYPE_DIRECTORY => TemplateOutputType::Directory,
                                         _ => return Err(ConfigParseError::InvalidOutputType),
                                     }
                                 },
@@ -254,11 +384,11 @@ pub fn parse_config_from_yaml_string(yaml: &str) -> Result<TemplateConfig, Confi
                     // - Included files -- These entries are globs to be used for matching, not direct filenames
                     match mapping.get(&YamlOwned::Value(ScalarOwned::String(CONFIG_KEY_INCLUDED_FILES.to_string()))) {
                         Some(owned_val) => {
-                            let mut file_globs = GlobSet::builder();
+                            let mut file_globs = HashSet::new();
                             match owned_val {
                                 YamlOwned::Value(ScalarOwned::String(val)) => {
                                     match Glob::new(val.as_str()) {
-                                        Ok(glob) => file_globs.add(glob),
+                                        Ok(glob) => file_globs.insert(glob),
                                         Err(glob_err) => {
                                             let originating_glob = glob_err.glob().and_then(|s| Some(s.to_string()));
                                             return Err(ConfigParseError::IncludedFileGlobParseError(originating_glob, glob_err.kind().clone()));
@@ -278,7 +408,7 @@ pub fn parse_config_from_yaml_string(yaml: &str) -> Result<TemplateConfig, Confi
                                         match v {
                                             YamlOwned::Value(ScalarOwned::String(val)) => {
                                                 match Glob::new(val.as_str()) {
-                                                    Ok(glob) => file_globs.add(glob),
+                                                    Ok(glob) => file_globs.insert(glob),
                                                     Err(glob_err) => {
                                                         let originating_glob = glob_err.glob().and_then(|s| Some(s.to_string()));
                                                         return Err(ConfigParseError::IncludedFileGlobParseError(originating_glob, glob_err.kind().clone()));
@@ -291,17 +421,13 @@ pub fn parse_config_from_yaml_string(yaml: &str) -> Result<TemplateConfig, Confi
                                 },
                                 _ => return Err(ConfigParseError::InvalidIncludedFiles),
                             };
-                            match file_globs.build() {
-                                Ok(globset) => config.update_included_file_patterns(globset),
-                                Err(glob_err) => {
-                                    let originating_glob = glob_err.glob().and_then(|s| Some(s.to_string()));
-                                    return Err(ConfigParseError::IncludedFileGlobParseError(originating_glob, glob_err.kind().clone()));
-                                },
-                            };
+                            let res = config.set_included_file_patterns(file_globs);
+                            if let Err(error) = res {
+                                return Err(error);
+                            }
                         },
                         None => return Err(ConfigParseError::NoIncludedFiles),
                     };
-                    
 
                     // - Variables
                     match mapping.get(&YamlOwned::Value(ScalarOwned::String(CONFIG_KEY_VARIABLES.to_string()))) {
@@ -381,6 +507,58 @@ mod test {
     include: "*.rs"
     "#;
 
+    const SINGLE_VARIABLE_FILE_CONFIG: &str = "
+    type: file
+    output:
+      filename: test.rs
+    include: template.rs
+    variables:
+      test_var: default value
+    ";
+
+    const MULTIPLE_VARIABLE_FILE_CONFIG: &str = "
+    type: file
+    output:
+      filename: test.rs
+    include: template.rs
+    variables:
+      test_var: default value
+      another_var: more default
+    ";
+
+    // This is an invalid configuration and should cause overall parsing errors
+    const MULTIPLE_INCLUDES_FILE_CONFIG: &str = "
+    type: file
+    output:
+      filename: test.rs
+    include:
+      - template.rs
+      - file.txt
+    variables:
+      test_var: default value
+      another_var: more default
+    ";
+
+    const MULTIPLE_INCLUDES_DIRECTORY_CONFIG: &str = "
+    type: directory
+    output:
+      directory: test-dir
+    include:
+      - template.rs
+      - file.txt
+    variables:
+      test_var: default value
+      another_var: more default
+    ";
+
+    const VALID_CONFIGS: [&str; 5] = [
+        SIMPLE_FILE_CONFIG,
+        SIMPLE_DIRECTORY_CONFIG,
+        SINGLE_VARIABLE_FILE_CONFIG,
+        MULTIPLE_VARIABLE_FILE_CONFIG,
+        MULTIPLE_INCLUDES_DIRECTORY_CONFIG,
+    ];
+
     #[test]
     pub fn parse_config_works_for_file_type_templates() {
         let config_res = parse_config_from_yaml_string(SIMPLE_FILE_CONFIG);
@@ -401,6 +579,58 @@ mod test {
         assert_eq!(config.get_output_type(), TemplateOutputType::Directory, "output type not parsed as Directory");
         assert_eq!(config.get_output_filename(), None, "output filename should be set for Directory output type");
         assert_eq!(config.get_output_directory(), Some("test-dir"), "output directory not parsed correctly");
+    }
+
+    #[test]
+    pub fn parse_config_works_for_multiple_variables() {
+        let config_res = parse_config_from_yaml_string(MULTIPLE_VARIABLE_FILE_CONFIG);
+        assert!(config_res.is_ok());
+        
+        let config = config_res.unwrap();
+        let variables = config.get_variable_items();
+
+        assert_eq!(variables.len(), 2);
+        assert!(variables.contains(&("test_var".to_string(), "default value".to_string())));
+        assert!(variables.contains(&("another_var".to_string(), "more default".to_string())));
+    }
+
+    #[test]
+    pub fn parse_config_works_for_multiple_includes_with_directory_type() {
+        let config_res = parse_config_from_yaml_string(MULTIPLE_INCLUDES_DIRECTORY_CONFIG);
+        assert!(config_res.is_ok());
+        
+        let config = config_res.unwrap();
+        let patterns = config.get_included_file_globs();
+
+        assert_eq!(patterns.len(), 2);
+        assert!(patterns.contains(&Glob::new("template.rs").unwrap()));
+        assert!(patterns.contains(&Glob::new("file.txt").unwrap()));
+    }
+
+    #[test]
+    pub fn parse_config_fails_for_multiple_includes_with_file_type() {
+        let config_res = parse_config_from_yaml_string(MULTIPLE_INCLUDES_FILE_CONFIG);
+        assert!(config_res.is_err());
+
+        assert_eq!(config_res.unwrap_err(), ConfigParseError::TooManyIncludedFileGlobs);
+    }
+
+    #[test]
+    pub fn config_render_config_file_produces_matching_config() {
+        for config_str in VALID_CONFIGS {
+            let config_res = parse_config_from_yaml_string(config_str);
+            assert!(config_res.is_ok(), "initial config didn't parse correctly");
+
+            let original_config = config_res.unwrap();
+            let rendered_config_str = original_config.render_config_file();
+
+            let config_res = parse_config_from_yaml_string(&rendered_config_str);
+            assert!(config_res.is_ok(), "rendered config didn't parse correctly: {:?}", rendered_config_str);
+
+            let new_config = config_res.unwrap();
+
+            assert_eq!(new_config, original_config, "rendered config doesn't match original config");
+        }
     }
 
     #[test]
