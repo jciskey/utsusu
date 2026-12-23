@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::fs::read_to_string;
 use std::path::Path;
 use std::collections::{HashMap, HashSet};
-use saphyr::{LoadableYamlNode, YamlOwned, ScalarOwned};
+use saphyr::{LoadableYamlNode, YamlOwned, ScalarOwned, YamlEmitter, Yaml, Mapping, Scalar};
 use globset::{Glob, GlobSet};
 use itertools;
 use itertools::Itertools;
@@ -14,6 +14,7 @@ use itertools::Itertools;
 // - config string parsing fn
 // - config file parsing fn
 
+pub const CONFIG_KEY_DESCRIPTION: &str = "description";
 pub const CONFIG_KEY_OUTPUT_TYPE: &str = "type";
 pub const CONFIG_KEY_OUTPUT_TOP_LEVEL: &str = "output";
 pub const CONFIG_KEY_OUTPUT_FILENAME: &str = "filename";
@@ -78,7 +79,8 @@ pub struct TemplateConfig {
     /// This maps variable names to default values.
     variables: HashMap<String, String>,
 
-    /// What this template outputs when it does rendering: a file, or a directory tree.
+    /// What this template outputs when it does rendering: a single file, or a directory tree of
+    /// files.
     output_type: TemplateOutputType,
 
     // Output::Filename: string; the default name of the file to write the rendered file template to
@@ -90,6 +92,9 @@ pub struct TemplateConfig {
     /// The directory to render this template to, if the output type is
     /// [TemplateOutputType::Directory], otherwise None.
     output_directory: Option<String>,
+
+    /// The user-readable description of the template.
+    description: String,
 }
 
 impl TemplateConfig {
@@ -102,24 +107,49 @@ impl TemplateConfig {
             output_type: TemplateOutputType::File,
             output_filename: None,
             output_directory: None,
+            description: String::new(),
         }
     }
 
-    pub fn render_config_file(&self) -> String {
-        // We're guaranteed to need at least 5 lines for a non-trivial config
-        let mut lines = Vec::with_capacity(5);
+    /// Returns the template configuration rendered to a string.
+    pub fn render_config_file(&self) -> Result<String, saphyr::EmitError> {
+        let mut output = String::new();
+
+        let res = self.render_config_file_to_writer(&mut output);
+
+        match res {
+            Ok(()) => Ok(output),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn render_config_file_to_writer<'a>(&self, mut writer: &'a mut dyn fmt::Write) -> Result<(), saphyr::EmitError> {
+        let mut top_level_mapping = Mapping::with_capacity(5);
+
+        // Render the template description
+        let description_key = Yaml::Value(Scalar::String(CONFIG_KEY_DESCRIPTION.into()));
+        let description_value = Yaml::Value(Scalar::String(self.description.clone().into()));
+        top_level_mapping.insert(description_key, description_value);
 
         // Render the output type
-        lines.push(format!("{}: {}", CONFIG_KEY_OUTPUT_TYPE, self.output_type));
+        let output_type_key = Yaml::Value(Scalar::String(CONFIG_KEY_OUTPUT_TYPE.into()));
+        let output_type_value = Yaml::Value(Scalar::String(self.output_type.to_string().into()));
+        top_level_mapping.insert(output_type_key, output_type_value);
 
         // Render the output filename/directory
-        lines.push(format!("{}:", CONFIG_KEY_OUTPUT_TOP_LEVEL));
-        let empty_str = String::new();
         let (key, value) = match self.output_type {
-            TemplateOutputType::File => (CONFIG_KEY_OUTPUT_FILENAME, self.output_filename.as_ref().unwrap_or_else(|| &empty_str)),
-            TemplateOutputType::Directory => (CONFIG_KEY_OUTPUT_DIRECTORY, self.output_directory.as_ref().unwrap_or_else(|| &empty_str)),
+            TemplateOutputType::File => (CONFIG_KEY_OUTPUT_FILENAME, self.output_filename.clone().unwrap_or_else(|| String::new())),
+            TemplateOutputType::Directory => (CONFIG_KEY_OUTPUT_DIRECTORY, self.output_directory.clone().unwrap_or_else(|| String::new())),
         };
-        lines.push(format!("  {}: {}", key, value));
+
+        let mut output_filename_dirname_mapping = Mapping::with_capacity(1);
+        let output_name_key = Yaml::Value(Scalar::String(key.into()));
+        let output_name_value = Yaml::Value(Scalar::String(value.into()));
+        output_filename_dirname_mapping.insert(output_name_key, output_name_value);
+
+        let output_output_key = Yaml::Value(Scalar::String(CONFIG_KEY_OUTPUT_TOP_LEVEL.into()));
+        let output_output_value = Yaml::Mapping(output_filename_dirname_mapping);
+        top_level_mapping.insert(output_output_key, output_output_value);
 
         // Render the included file patterns
         match self._internal_included_file_patterns.len() {
@@ -131,31 +161,45 @@ impl TemplateConfig {
                     .map_or_default(|glob| {
                         glob.glob()
                     });
-                lines.push(format!("{}: \"{}\"", CONFIG_KEY_INCLUDED_FILES, pattern));
+                let included_file_patterns_key = Yaml::Value(Scalar::String(CONFIG_KEY_INCLUDED_FILES.into()));
+                let included_file_patterns_value = Yaml::Value(Scalar::String(pattern.into()));
+                top_level_mapping.insert(included_file_patterns_key, included_file_patterns_value);
             },
             _ => {
-                lines.push(format!("{}:", CONFIG_KEY_INCLUDED_FILES));
+                let mut patterns_sequence = Vec::new();
                 for pattern in itertools::sorted(self._internal_included_file_patterns.iter().map(|g| g.glob())) {
-                    lines.push(format!("  - \"{}\"", pattern));
+                    patterns_sequence.push(Yaml::Value(Scalar::String(pattern.into())));
                 }
+                let included_file_patterns_key = Yaml::Value(Scalar::String(CONFIG_KEY_INCLUDED_FILES.into()));
+                let included_file_patterns_value = Yaml::Sequence(patterns_sequence);
+                top_level_mapping.insert(included_file_patterns_key, included_file_patterns_value);
             },
         };
 
         // Render the variables
         match self.variables.len() {
             0 => {},
-            _ => {
-                lines.push(format!("{}:", CONFIG_KEY_VARIABLES));
+            count => {
+                let mut variables_mapping = Mapping::with_capacity(count);
                 self.variables.iter()
                     .sorted_by(|a, b| Ord::cmp(&a.0, &b.0))
                     .for_each(|(key, default)| {
-                        lines.push(format!("  {}: {}", key, default));
+                        let var_key = Yaml::Value(Scalar::String(key.into()));
+                        let var_value = Yaml::Value(Scalar::String(default.into()));
+                        variables_mapping.insert(var_key, var_value);
                     });
+
+                let variables_key = Yaml::Value(Scalar::String(CONFIG_KEY_VARIABLES.into()));
+                let variables_value = Yaml::Mapping(variables_mapping);
+                top_level_mapping.insert(variables_key, variables_value);
             },
         };
 
-        // Construct the final config file string
-        lines.join("\n")
+        // Dump the final config file string
+        let doc = Yaml::Mapping(top_level_mapping);
+        let mut emitter = YamlEmitter::new(&mut writer);
+        emitter.quoted_value(true);
+        emitter.dump(&doc)
     }
 
     /// Sets the matching patterns for files that this template will render.
@@ -185,6 +229,11 @@ impl TemplateConfig {
     /// Returns all of the filename patterns to be included.
     pub fn get_included_file_globs(&self) -> HashSet<Glob> {
         self._internal_included_file_patterns.clone()
+    }
+
+    /// Returns all of the variables that were declared by this template.
+    pub fn get_variables(&self) -> HashSet<String> {
+        self.variables.keys().cloned().collect::<HashSet<String>>()
     }
 
     /// Returns clones of all the (key, default) variable pairs.
@@ -219,6 +268,7 @@ impl TemplateConfig {
         self
     }
 
+    /// Returns the output type of the template.
     pub fn get_output_type(&self) -> TemplateOutputType {
         self.output_type
     }
@@ -233,6 +283,7 @@ impl TemplateConfig {
         self
     }
 
+    /// Returns a wrapped reference to the output filename, if the output type is [TemplateOutputType::File]. Otherwise returns None.
     pub fn get_output_filename(&self) -> Option<&str> {
         self.output_filename.as_deref()
     }
@@ -247,10 +298,25 @@ impl TemplateConfig {
         self
     }
 
+    /// Returns a wrapped reference to the output directory, if the output type is [TemplateOutputType::Directory]. Otherwise returns None.
     pub fn get_output_directory(&self) -> Option<&str> {
         self.output_directory.as_deref()
     }
 
+    /// Sets the template description string.
+    pub fn set_description(&mut self, description: &str) -> &mut Self {
+        self.description = description.to_string();
+
+        self
+    }
+
+    /// Returns a reference to the template description string.
+    pub fn get_description(&self) -> &str {
+        &self.description
+    }
+
+    /// Returns the context used for rendering the template. Contains all of the declared
+    /// variables and their default values.
     pub fn get_render_context(&self) -> tera::Context {
         let mut context = tera::Context::new();
 
@@ -289,6 +355,7 @@ impl Eq for TemplateConfig {}
 pub enum ConfigParseError {
     YamlParseError(saphyr::ScanError),
     ConfigMustBeAMapping,
+    InvalidDescription,
     NoOutputConfig,
     OutputConfigMustBeAMapping,
     NoOutputType,
@@ -320,6 +387,19 @@ pub fn parse_config_from_yaml_string(yaml: &str) -> Result<TemplateConfig, Confi
                 YamlOwned::Mapping(mapping) => {
                     let mut config = TemplateConfig::new();
                     // Parse the data
+                    // - Description
+                    let description = match mapping.get(&YamlOwned::Value(ScalarOwned::String(CONFIG_KEY_DESCRIPTION.to_string()))) {
+                        Some(owned_val) => {
+                            match owned_val {
+                                YamlOwned::Value(ScalarOwned::String(val)) => val.as_str(),
+                                _ => return Err(ConfigParseError::InvalidDescription),
+                            }
+                        },
+                        None => &"",
+                    };
+
+                    config.set_description(description);
+
                     // - Output type
                     let output_type = match mapping.get(&YamlOwned::Value(ScalarOwned::String(CONFIG_KEY_OUTPUT_TYPE.to_string()))) {
                         Some(owned_val) => {
@@ -498,6 +578,7 @@ mod test {
     output:
       filename: test.rs
     include: template.rs
+    description: A simple file-type configuration
     ";
 
     const SIMPLE_DIRECTORY_CONFIG: &str = r#"
@@ -505,6 +586,7 @@ mod test {
     output:
       directory: test-dir
     include: "*.rs"
+    description: A simple directory-type configuration
     "#;
 
     const SINGLE_VARIABLE_FILE_CONFIG: &str = "
@@ -514,6 +596,7 @@ mod test {
     include: template.rs
     variables:
       test_var: default value
+    description: A simple file-type configuration with a single variable
     ";
 
     const MULTIPLE_VARIABLE_FILE_CONFIG: &str = "
@@ -524,6 +607,7 @@ mod test {
     variables:
       test_var: default value
       another_var: more default
+    description: A simple file-type configuration with multiple variables
     ";
 
     // This is an invalid configuration and should cause overall parsing errors
@@ -537,6 +621,7 @@ mod test {
     variables:
       test_var: default value
       another_var: more default
+    description: An invalid file-type configuration with too many file includes
     ";
 
     const MULTIPLE_INCLUDES_DIRECTORY_CONFIG: &str = "
@@ -549,6 +634,7 @@ mod test {
     variables:
       test_var: default value
       another_var: more default
+    description: A simple directory-type configuration with multiple file includes
     ";
 
     const VALID_CONFIGS: [&str; 5] = [
@@ -622,7 +708,10 @@ mod test {
             assert!(config_res.is_ok(), "initial config didn't parse correctly");
 
             let original_config = config_res.unwrap();
-            let rendered_config_str = original_config.render_config_file();
+            let rendered_config_str_res = original_config.render_config_file();
+            assert!(rendered_config_str_res.is_ok(), "config didn't render properly: {:?}", rendered_config_str_res.unwrap_err());
+
+            let rendered_config_str = rendered_config_str_res.unwrap();
 
             let config_res = parse_config_from_yaml_string(&rendered_config_str);
             assert!(config_res.is_ok(), "rendered config didn't parse correctly: {:?}", rendered_config_str);
@@ -630,6 +719,35 @@ mod test {
             let new_config = config_res.unwrap();
 
             assert_eq!(new_config, original_config, "rendered config doesn't match original config");
+        }
+    }
+
+    #[test]
+    pub fn config_description_and_no_description_both_parse_correctly() {
+        for config_str in VALID_CONFIGS {
+            let config_res = parse_config_from_yaml_string(config_str);
+            assert!(config_res.is_ok(), "initial config didn't parse correctly");
+
+            let mut original_config = config_res.unwrap();
+
+            let original_description = original_config.get_description();
+
+            assert_ne!(original_description, "", "initial config didn't parse the description");
+
+            original_config.set_description("");
+
+            let rendered_config_str_res = original_config.render_config_file();
+            assert!(rendered_config_str_res.is_ok(), "config didn't render properly: {:?}", rendered_config_str_res.unwrap_err());
+
+            let rendered_config_str = rendered_config_str_res.unwrap();
+
+            let config_res = parse_config_from_yaml_string(&rendered_config_str);
+            assert!(config_res.is_ok(), "rendered config didn't parse correctly: {:?}", rendered_config_str);
+
+            let new_config = config_res.unwrap();
+            let new_description = new_config.get_description();
+
+            assert_eq!(new_description, "", "rendered config didn't parse with an empty description");
         }
     }
 
