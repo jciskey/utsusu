@@ -15,7 +15,7 @@ clap = { version = "4.5.42", features = ["env"] }
 directories = "6.0.0"
 globset = "0.4.16"
 itertools = "0.16.0"
-saphyr = "0.0.6"
+saphyr = "0.4.1"
 tera = "1.20.0"
 
 [[bin]]
